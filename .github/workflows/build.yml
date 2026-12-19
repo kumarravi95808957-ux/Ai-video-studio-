@@ -1,1 +1,35 @@
+name: AI Video Studio Build
 
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project ZIP
+        run: |
+          mkdir -p extracted
+          unzip -o AI-Video-Studio-GitHub-Ready.zip -d extracted
+
+      - name: Verify project files
+        run: |
+          find extracted -name settings.gradle.kts -type f
+          find extracted -name app -type d
+
+      - name: Create source archive
+        run: |
+          cd extracted
+          zip -r ../AI-Video-Studio-Complete.zip .
+
+      - name: Upload source ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Video-Studio-Complete
+          path: AI-Video-Studio-Complete.zip
