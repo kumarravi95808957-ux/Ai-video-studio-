@@ -19,8 +19,18 @@ steps:
 
   - name: Extract Android project ZIP
     run: |
+      mkdir -p extracted
       unzip -o AI-Video-Studio-Complete.zip -d extracted
-      echo "Project extracted"
+      echo "Project extracted successfully"
+
+  - name: Find Android project
+    run: |
+      PROJECT_DIR=$(dirname "$(find extracted -name settings.gradle.kts -type f | head -n 1)")
+      if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+        echo "Android project files not found"
+        exit 1
+      fi
+      echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
   - name: Setup Java
     uses: actions/setup-java@v4
@@ -28,29 +38,32 @@ steps:
       distribution: temurin
       java-version: '17'
 
-  - name: Setup Gradle
-    uses: gradle/actions/setup-gradle@v4
-
   - name: Setup Android SDK
     uses: android-actions/setup-android@v3
 
-  - name: Install Android SDK
-    run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+  - name: Setup Gradle
+    uses: gradle/actions/setup-gradle@v4
 
   - name: Build Debug APK
-    working-directory: extracted/AI-Video-Studio
-    run: gradle assembleDebug --no-daemon
+    run: |
+      cd "$PROJECT_DIR"
+      if [ -f gradlew ]; then
+        chmod +x gradlew
+        ./gradlew assembleDebug --no-daemon
+      else
+        gradle assembleDebug --no-daemon
+      fi
 
   - name: Upload APK
     uses: actions/upload-artifact@v4
     with:
       name: AI-Video-Studio-Debug-APK
-      path: extracted/AI-Video-Studio/app/build/outputs/apk/debug/*.apk
+      path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
 
   - name: Create Complete Source ZIP
     run: |
       cd extracted
-      zip -r ../AI-Video-Studio-Source.zip AI-Video-Studio
+      zip -r ../AI-Video-Studio-Source.zip . -x "*/build/*" "*/.gradle/*"
 
   - name: Upload Source ZIP
     uses: actions/upload-artifact@v4
