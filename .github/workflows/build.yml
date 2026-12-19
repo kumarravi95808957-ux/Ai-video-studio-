@@ -1,7 +1,10 @@
-name: AI Video Studio - Android APK Build
+name: Android CI Build and Package
 
-"on":
+on:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -11,107 +14,156 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build, Test, and Package AI Video Studio
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract Main ZIP
+      - name: Extract and locate Android project
+        id: locate
         shell: bash
         run: |
-          set -e
-          mkdir -p workspace
-          unzip -o AI-Video-Studio-GitHub-Ready.zip -d workspace
+          set -euo pipefail
 
-      - name: Extract Nested Project ZIP
-        shell: bash
-        run: |
-          set -e
-          NESTED_ZIP=$(find workspace -type f -name '*.zip' -print -quit)
+          PROJECT_DIR=""
 
-          if [ -n "$NESTED_ZIP" ]; then
-            mkdir -p workspace/android-project
-            unzip -o "$NESTED_ZIP" -d workspace/android-project
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            PROJECT_DIR="."
+          elif [ -f "AI-Video-Studio/settings.gradle.kts" ] || [ -f "AI-Video-Studio/settings.gradle" ]; then
+            PROJECT_DIR="AI-Video-Studio"
+          else
+            ZIP_FILE=""
+            for candidate in "AI-Video-Studio-GitHub-Ready.zip" "AI-Video-Studio-Complete.zip"; do
+              if [ -f "$candidate" ]; then
+                ZIP_FILE="$candidate"
+                break
+              fi
+            done
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' | head -n 1 || true)"
+            fi
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Found archive: $ZIP_FILE — extracting..."
+              mkdir -p extracted_project
+              unzip -q -o "$ZIP_FILE" -d extracted_project
+              FOUND_SETTINGS="$(find extracted_project -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
+              if [ -n "$FOUND_SETTINGS" ]; then
+                PROJECT_DIR="$(dirname "$FOUND_SETTINGS")"
+              fi
+            fi
           fi
 
-      - name: Locate Android Project
-        id: project
-        shell: bash
-        run: |
-          set -e
-          SETTINGS=$(find workspace -type f -name settings.gradle.kts -print -quit)
-
-          if [ -z "$SETTINGS" ]; then
-            SETTINGS=$(find workspace -type f -name settings.gradle -print -quit)
+          if [ -z "$PROJECT_DIR" ]; then
+            FOUND_SETTINGS="$(find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) | head -n 1 || true)"
+            if [ -n "$FOUND_SETTINGS" ]; then
+              PROJECT_DIR="$(dirname "$FOUND_SETTINGS")"
+            fi
           fi
 
-          if [ -z "$SETTINGS" ]; then
-            echo "Android Gradle project not found"
+          if [ -z "$PROJECT_DIR" ] || [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "::error::Could not locate Android project (settings.gradle.kts and app/ directory)."
+            ls -la
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "Resolved Android project directory: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "App Gradle file missing"
-            exit 1
-          fi
-
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Found Android project: $PROJECT_DIR"
-
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Install Android SDK Packages
-        shell: bash
-        run: |
-          set -e
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
-          echo "Android SDK: $SDK_ROOT"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
-          SDKMANAGER=$(command -v sdkmanager || true)
-          if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)
-          fi
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found"
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Setup Gradle
+      - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: "8.10.2"
+
+      - name: Validate Gradle project
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: gradle tasks --all --stacktrace
+
+      - name: Run unit tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: gradle testDebugUnitTest --info --stacktrace
 
       - name: Build Debug APK
-        working-directory: ${{ steps.project.outputs.dir }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Check release signing secrets
+        id: signing
         shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets detected."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; skipping release APK."
+          fi
 
-      - name: Verify APK
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Build signed Release APK
+        if: steps.signing.outputs.enabled == 'true'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          find app/build/outputs/apk/debug -type f -name '*.apk' -print
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          gradle assembleRelease --stacktrace
+          rm -f "$ANDROID_KEYSTORE_PATH"
 
-      - name: Upload Android APK
+      - name: Package clean source ZIP
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIST_DIR"
+          zip -r "$DIST_DIR/AI-Video-Studio-Complete.zip" . \
+            -x ".git/*" "build/*" "*/build/*" ".gradle/*" "*/.gradle/*" "extracted_project/*" "*.apk" "*.keystore" "local.properties"
+          unzip -t "$DIST_DIR/AI-Video-Studio-Complete.zip"
+
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AI-Video-Studio-Android-APK
-          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          name: AI-Video-Studio-Debug-APK
+          path: ${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
+
+      - name: Upload Release APK artifact
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Video-Studio-Release-APK
+          path: ${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload complete source ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Video-Studio-Source-ZIP
+          path: ${{ runner.temp }}/dist/AI-Video-Studio-Complete.zip
+          if-no-files-found: error
